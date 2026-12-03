@@ -1,0 +1,162 @@
+%matplotlib inline
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.gridspec import GridSpec
+from scipy.ndimage import gaussian_filter
+from skimage import data, img_as_float, restoration
+from skimage.metrics import structural_similarity as ssim
+
+rng = np.random.default_rng(0)
+orig = img_as_float(data.astronaut())[::2, ::2]
+
+
+def blur(x, s):
+    chans = [gaussian_filter(x[..., c], s) for c in range(3)]
+    return np.stack(chans, -1)
+
+
+def noise(x, s):
+    return np.clip(x + rng.normal(0, s, x.shape), 0, 1)
+
+
+def score(x):
+    return ssim(orig, x, channel_axis=-1, data_range=1)
+
+
+def denoise(x, h):
+    return restoration.denoise_nl_means(
+        x, patch_size=5, patch_distance=6, h=h,
+        channel_axis=-1, fast_mode=True)
+
+
+def deblur(x, sigma, it):
+    psf = np.zeros((9, 9))
+    psf[4, 4] = 1
+    psf = gaussian_filter(psf, sigma)
+    psf = psf / psf.sum()
+    chans = [restoration.richardson_lucy(x[..., c], psf, num_iter=it)
+             for c in range(3)]
+    return np.clip(np.stack(chans, -1), 0, 1)
+
+
+SIGMA = 1.2
+NOISE = 0.03
+H_BEST = 0.02
+
+blurred = blur(orig, SIGMA)
+noisy = noise(blurred, NOISE)
+denoised = denoise(noisy, H_BEST)
+deblurred = deblur(denoised, SIGMA, 8)
+
+steps = [
+    ("Original", orig),
+    ("Step 1\n+ Blur", blurred),
+    ("Step 2\n+ Noise", noisy),
+    ("Step 3\nDenoise", denoised),
+    ("Step 4\nDeblur", deblurred),
+]
+names = [n for n, _ in steps]
+scores = [score(im) for _, im in steps]
+
+print("Step-by-step quality score (SSIM, 1.0 = identical to original)")
+for n, s in zip(names, scores):
+    print("  %-18s %.3f" % (n.replace("\n", " "), s))
+
+# ---------- sweeps for the extra graphs
+sev = np.linspace(0, 1, 8)
+blur_curve = [score(blur(orig, 0.01 + 3.0 * s)) for s in sev]
+noise_curve = [score(noise(orig, 0.15 * s)) for s in sev]
+
+h_vals = [0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.12]
+h_curve = [score(denoise(noisy, h)) for h in h_vals]
+
+it_vals = [0, 4, 8, 12, 16, 24]
+it_curve = []
+for it in it_vals:
+    if it == 0:
+        it_curve.append(score(denoised))
+    else:
+        it_curve.append(score(deblur(denoised, SIGMA, it)))
+
+u = np.linspace(0, 1, 100)
+row = 100
+
+
+def gray(im):
+    return im.mean(-1)
+
+
+# ---------- figure
+fig = plt.figure(figsize=(18, 17))
+gs = GridSpec(4, 30, figure=fig,
+              height_ratios=[1, 1, 1.1, 1], hspace=0.75, wspace=4)
+
+for i, (n, im) in enumerate(steps):
+    ax = fig.add_subplot(gs[0, 6 * i:6 * i + 6])
+    ax.imshow(im)
+    ax.axis("off")
+    ax.set_title("%s\nscore = %.3f" % (n, scores[i]))
+
+# 1) score at every step
+ax = fig.add_subplot(gs[1, 0:10])
+ax.plot(range(5), scores, "o-", lw=3, ms=8)
+ax.axvspan(0.5, 2.5, color="red", alpha=0.08)
+ax.axvspan(2.5, 4.5, color="green", alpha=0.08)
+ax.set_xticks(range(5))
+ax.set_xticklabels(["Orig", "Blur", "Noise", "Denoise", "Deblur"])
+ax.set_ylabel("SSIM")
+ax.set_title("1) Score at every step\n(red = damage, green = repair)")
+ax.grid(alpha=0.3)
+
+# 2) damage sweeps
+ax = fig.add_subplot(gs[1, 10:20])
+ax.plot(sev, blur_curve, "o-", label="Blur only")
+ax.plot(sev, noise_curve, "s-", label="Noise only")
+ax.set_xlabel("Severity (0 = none, 1 = max)")
+ax.set_ylabel("SSIM")
+ax.legend()
+ax.grid(alpha=0.3)
+ax.set_title("2) More damage = lower score")
+
+# 3) SHAMISA soft weight
+ax = fig.add_subplot(gs[1, 20:30])
+ax.plot(u, np.exp(-3 * u), lw=3, color="tab:red")
+ax.set_xlabel("Severity gap")
+ax.set_ylabel("Pull strength")
+ax.grid(alpha=0.3)
+ax.set_title("3) SHAMISA soft weight e^(-3u)\n"
+             "(mild damage stays close, heavy drifts away)")
+
+# 4) pixel profile
+ax = fig.add_subplot(gs[2, :])
+colors = ["black", "tab:blue", "tab:red", "tab:green", "tab:orange"]
+for (n, im), c in zip(steps, colors):
+    lw = 2 if n == "Original" else 1.3
+    ax.plot(gray(im)[row, 40:140], color=c, lw=lw,
+            label=n.replace("\n", " "))
+ax.set_xlabel("Pixel position along one row")
+ax.set_ylabel("Brightness")
+ax.set_title("4) What happens to the pixels: blur smooths edges, "
+             "noise adds jitter, repair restores them")
+ax.legend(ncol=5)
+ax.grid(alpha=0.3)
+
+# 5) denoise strength
+ax = fig.add_subplot(gs[3, 0:15])
+ax.plot(h_vals, h_curve, "o-", color="tab:green", lw=2)
+ax.axvline(H_BEST, ls="--", color="gray")
+ax.set_xlabel("Denoise strength (h)")
+ax.set_ylabel("SSIM")
+ax.set_title("5) Denoising: too weak leaves noise, too strong blurs detail")
+ax.grid(alpha=0.3)
+
+# 6) deblur iterations
+ax = fig.add_subplot(gs[3, 15:30])
+ax.plot(it_vals, it_curve, "o-", color="tab:orange", lw=2)
+ax.axvline(8, ls="--", color="gray")
+ax.set_xlabel("Deblur iterations")
+ax.set_ylabel("SSIM")
+ax.set_title("6) Deblurring: improves, peaks, then over-sharpens")
+ax.grid(alpha=0.3)
+
+plt.show()
